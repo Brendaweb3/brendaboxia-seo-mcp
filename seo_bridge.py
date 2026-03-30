@@ -17,6 +17,7 @@ from fastmcp import FastMCP
 mcp = FastMCP("brendaboxia-seo")
 
 GOOGLE_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "")
+SERPAPI_KEY = os.environ.get("SERPAPI_KEY", "")
 
 
 # ─── HTTP Helper ────────────────────────────────────────────────────────────
@@ -38,6 +39,25 @@ def _key() -> str:
     if not k:
         raise ValueError("GOOGLE_MAPS_API_KEY non configurée. Ajoutez-la dans mcp_config.json.")
     return k
+
+
+# ─── SerpApi Helpers ────────────────────────────────────────────────────────
+
+def _serpapi_key() -> str:
+    k = SERPAPI_KEY
+    if not k:
+        raise ValueError("SERPAPI_KEY non configurée. Ajoutez-la dans mcp_config.json (dans brendaboxia-seo env).")
+    return k
+
+def _serpapi_req(engine: str, query: str, **kwargs) -> dict:
+    params = {"engine": engine, "q": query, "api_key": _serpapi_key()}
+    params.update(kwargs)
+    q = urllib.parse.urlencode(params)
+    url = f"https://serpapi.com/search.json?{q}"
+    r = _get(url)
+    if "error" in r:
+        return {"error": r["error"]}
+    return r.get("data", {})
 
 
 # ─── Places Helpers ─────────────────────────────────────────────────────────
@@ -290,6 +310,106 @@ def check_nap_consistency(business_name: str, place_id: str) -> str:
         "status": "✅ NAP cohérent" if not alerts else "⚠️ Problèmes détectés",
         "audit_date": datetime.now().isoformat(),
     }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def search_serpapi(query: str, engine: str = "bing", location: str = "") -> str:
+    """
+    Recherche via SerpApi (Bing, Apple Maps, etc.) pour vérifier les présences multi-plateformes.
+
+    Args:
+        query: Le terme de recherche (ex: "Olano Saint-Jean-de-Luz")
+        engine: Moteur de recherche (ex: "bing", "apple_maps", "google", "yelp")
+        location: Localisation optionnelle à cibler (ex: "Saint-Jean-de-Luz, France")
+
+    Returns:
+        Résultats pertinents pour l'audit (Organic ou Local)
+    """
+    params = {}
+    if location:
+        params["location"] = location
+
+    res = _serpapi_req(engine, query, **params)
+    if "error" in res:
+        return json.dumps(res, ensure_ascii=False, indent=2)
+
+    out_results = []
+    # Bing Local / Google Local
+    if "local_results" in res:
+        local = res["local_results"]
+        if isinstance(local, list):
+            out_results = [{"title": r.get("title"), "address": r.get("address") or r.get("snippet"), "phone": r.get("phone"), "rating": r.get("rating")} for r in local[:5]]
+        else:
+            out_results = local
+    # Apple maps / Yelp etc can be different, fallback to organic
+    elif "organic_results" in res:
+        out_results = [{"title": r.get("title"), "link": r.get("link"), "snippet": r.get("snippet")} for r in res["organic_results"][:5]]
+
+    out = {
+        "engine": engine,
+        "query": query,
+        "location_used": location,
+        "results": out_results if out_results else "Aucun résultat structuré direct, vérifiez les paramètres d'API.",
+    }
+    return json.dumps(out, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def audit_cross_platform_nap(place_id: str) -> str:
+    """
+    Vérifie la présence et la cohérence NAP d'un établissement sur Google, Bing, et Apple Maps.
+    Utilise les coordonnées GPS exactes de Google pour forcer la recherche Apple Maps dans le rayon.
+
+    Args:
+        place_id: Le Google Place ID de l'établissement de référence.
+
+    Returns:
+        Rapport consolidé avec les données structurées Google, Bing Local et Apple Maps.
+    """
+    d = _place_details(place_id)
+    if "error" in d:
+        return json.dumps(d, ensure_ascii=False, indent=2)
+
+    name = d.get("name", "")
+    address = d.get("formatted_address", "")
+    phone = d.get("formatted_phone_number", "")
+    loc = d.get("geometry", {}).get("location", {})
+    lat = loc.get("lat")
+    lng = loc.get("lng")
+
+    report = {
+        "google_baseline": {
+            "name": name,
+            "address": address,
+            "phone": phone,
+            "coordinates": f"{lat},{lng}" if lat and lng else "Manquantes"
+        },
+        "bing_maps": None,
+        "apple_maps": None
+    }
+
+    # BING LOCAL - on renforce avec nom + adresse
+    bing_res = _serpapi_req("bing", query=f"{name} {address}")
+    if isinstance(bing_res.get("local_results"), list):
+        report["bing_maps"] = [{"id": "bing_local", "title": r.get("title"), "address": r.get("address") or r.get("snippet"), "phone": r.get("phone")} for r in bing_res["local_results"][:3]]
+    elif isinstance(bing_res.get("local_results"), dict):
+        report["bing_maps"] = [bing_res["local_results"]]
+    else:
+        report["bing_maps"] = f"Pas de fiche locale Bing stricte trouvée. Essayer de vérifier manuellement le domaine."
+
+    # APPLE MAPS - nécessite ll=@lat,lng,14z
+    if lat and lng:
+        apple_res = _serpapi_req("apple_maps", query=name, type="search", ll=f"@{lat},{lng},14z")
+        if isinstance(apple_res.get("local_results"), list):
+             report["apple_maps"] = [{"id": "apple", "title": r.get("title"), "address": r.get("address"), "phone": r.get("phone")} for r in apple_res["local_results"][:3]]
+        elif isinstance(apple_res.get("local_results"), dict):
+             report["apple_maps"] = [apple_res["local_results"]]
+        else:
+             report["apple_maps"] = "Aucun point de vente OLANO identifié avec précision par Apple Maps dans ce rayon GPS."
+    else:
+        report["apple_maps"] = "Coordonnées GPS Google absentes, test Apple Maps impossible."
+
+    return json.dumps(report, ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":
